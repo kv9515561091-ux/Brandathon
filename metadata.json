@@ -1,0 +1,5 @@
+{
+  "name": "Bradathon",
+  "description": "A real-time multi-device trading simulation with admin controls and live projection desk.",
+  "requestFramePermissions": []
+}
