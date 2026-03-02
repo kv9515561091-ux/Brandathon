@@ -2,6 +2,69 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer } from "http";
+import Redis from "ioredis";
+import { generateText } from "ai";
+import { google } from "@ai-sdk/google";
+
+const getRedisUrl = () => {
+  const rawUrl = process.env.REDIS_URL;
+  if (!rawUrl) return null;
+
+  const extract = (str: string) => {
+    const rIndex = str.indexOf('redis://');
+    const rsIndex = str.indexOf('rediss://');
+    if (rIndex !== -1 || rsIndex !== -1) {
+      const start = (rsIndex !== -1 && (rIndex === -1 || rsIndex < rIndex)) ? rsIndex : rIndex;
+      let url = str.substring(start);
+      // Remove trailing quotes, whitespace, or URL-encoded quotes
+      url = url.replace(/["'\s%22]+$/g, '');
+      return url;
+    }
+    return null;
+  };
+
+  // Try raw first
+  let result = extract(rawUrl);
+  if (result) return result;
+
+  // Try decoding
+  try {
+    const decoded = decodeURIComponent(rawUrl);
+    result = extract(decoded);
+    if (result) return result;
+  } catch (e) {}
+
+  // Try double decoding just in case
+  try {
+    const doubleDecoded = decodeURIComponent(decodeURIComponent(rawUrl));
+    result = extract(doubleDecoded);
+    if (result) return result;
+  } catch (e) {}
+
+  return rawUrl.trim();
+};
+
+const redisUrl = getRedisUrl();
+if (redisUrl) {
+  const maskedUrl = redisUrl.replace(/:[^:@]+@/, ':****@');
+  console.log(`Connecting to Redis: ${maskedUrl}`);
+}
+const redis = redisUrl ? new Redis(redisUrl, {
+  maxRetriesPerRequest: null,
+  connectTimeout: 10000,
+  retryStrategy(times) {
+    const delay = Math.min(times * 50, 2000);
+    return delay;
+  }
+}) : null;
+
+if (redis) {
+  redis.on("error", (err) => {
+    console.error("Redis Client Error:", err);
+  });
+}
+
+const STATE_KEY = "bradathon_state";
 
 interface Team {
   id: string;
@@ -62,8 +125,54 @@ const INITIAL_STATE: AppState = {
 
 let state: AppState = JSON.parse(JSON.stringify(INITIAL_STATE));
 
+async function saveState() {
+  if (redis) {
+    try {
+      await redis.set(STATE_KEY, JSON.stringify(state));
+    } catch (e) {
+      console.error("Failed to save state to Redis", e);
+    }
+  }
+}
+
+async function loadState() {
+  if (redis) {
+    try {
+      const saved = await redis.get(STATE_KEY);
+      if (saved) {
+        state = JSON.parse(saved);
+        console.log("State loaded from Redis");
+      }
+    } catch (e) {
+      console.error("Failed to load state from Redis", e);
+    }
+  }
+}
+
 async function startServer() {
+  await loadState();
   const app = express();
+  app.use(express.json());
+
+  // API routes
+  app.get("/api/health", (req, res) => {
+    res.json({ status: "ok" });
+  });
+
+  // Vercel AI SDK Example Route
+  app.post("/api/ai/analyze", async (req, res) => {
+    try {
+      const { prompt } = req.body;
+      const { text } = await generateText({
+        model: google("gemini-1.5-flash"),
+        prompt: prompt || "Analyze the current market situation for Bradathon.",
+      });
+      res.json({ analysis: text });
+    } catch (e) {
+      console.error("AI Analysis failed", e);
+      res.status(500).json({ error: "AI Analysis failed" });
+    }
+  });
   const server = createServer(app);
   const wss = new WebSocketServer({ server });
 
@@ -96,6 +205,7 @@ async function startServer() {
         if (team) {
           team.cash = action.cash;
           broadcast({ type: "STATE_UPDATED", state });
+          saveState();
         }
         break;
       }
@@ -104,6 +214,7 @@ async function startServer() {
         if (team && action.name) {
           team.name = action.name;
           broadcast({ type: "STATE_UPDATED", state });
+          saveState();
         }
         break;
       }
@@ -116,6 +227,7 @@ async function startServer() {
             team.portfolio = {};
           }
           broadcast({ type: "STATE_UPDATED", state });
+          saveState();
         }
         break;
       }
@@ -128,11 +240,13 @@ async function startServer() {
         };
         state.teams.push(newTeam);
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "DELETE_TEAM": {
         state.teams = state.teams.filter(t => t.id !== action.teamId);
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "TRADE": {
@@ -184,6 +298,7 @@ async function startServer() {
             if (state.logs.length > 1000) state.logs.pop();
 
             broadcast({ type: "STATE_UPDATED", state });
+            saveState();
           }
         }
         break;
@@ -197,11 +312,13 @@ async function startServer() {
           if (c.history.length > 50) c.history.shift();
         });
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "UPDATE_SENTIMENT": {
         state.marketSentiment = action.sentiment;
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "ADD_COMPANY": {
@@ -214,11 +331,13 @@ async function startServer() {
         };
         state.companies.push(newComp);
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "DELETE_COMPANY": {
         state.companies = state.companies.filter(c => c.id !== action.companyId);
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "UPDATE_COMPANY": {
@@ -231,6 +350,7 @@ async function startServer() {
             comp.history.push(comp.price);
           }
           broadcast({ type: "STATE_UPDATED", state });
+          saveState();
         }
         break;
       }
@@ -238,11 +358,13 @@ async function startServer() {
         if (action.appName !== undefined) state.appName = action.appName;
         if (action.appLogo !== undefined) state.appLogo = action.appLogo;
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
       case "RESET": {
         state = JSON.parse(JSON.stringify(INITIAL_STATE));
         broadcast({ type: "STATE_UPDATED", state });
+        saveState();
         break;
       }
     }
@@ -257,6 +379,7 @@ async function startServer() {
       if (c.history.length > 50) c.history.shift();
     });
     broadcast({ type: "STATE_UPDATED", state });
+    saveState();
   }, 5000);
 
   if (process.env.NODE_ENV !== "production") {
